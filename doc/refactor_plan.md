@@ -1,5 +1,13 @@
 # Multi-Account Refactor Plan
 
+## Status (2026-12-14)
+
+- Phases 1–4: mostly done. `parse_account_ids_arg` and `collapse_transfer_rows` in `finance_tracker.py` (tested in `tests/test_collapse.py`); month transactions/totals/balances and `/api/templates` accept `account_ids`; the frontend sends `account_ids` / `collapse=true` instead of filtering itself.
+- Phase 5: not finished.
+  - `calculateTransferAwareTotals` in `static/js/app.js` still computes template net/section totals client-side; `/api/templates` does not return totals yet.
+  - `getVisibleTxnRows` in `static/js/app.js` is now a no-op and can be removed.
+- Phase 6: API contract not documented yet.
+
 ## Goal
 
 Create a cleaner separation between business logic and UI by migrating account/filter/transfer logic from `static/js/app.js` into the Python API, while preserving the existing frontend behavior and minimizing user disruption.
