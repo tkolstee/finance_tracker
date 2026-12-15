@@ -74,8 +74,9 @@ When you add a schema change:
 
 1. Add a new migration function in [db_migrations.py](db_migrations.py).
 2. Bump the schema version there.
-3. Bump the app version in [VERSION](VERSION) if the release includes user-visible changes.
-4. Run the app once so the migration applies before normal use.
+3. Update `PG_BASELINE` (new PostgreSQL users) and add a matching step in `_ensure_pg_schema` (existing PostgreSQL users). On PostgreSQL the version is kept in each user's `ft_u<id>_schema_version` table.
+4. Bump the app version in [VERSION](VERSION) if the release includes user-visible changes.
+5. Run the app once so the migration applies before normal use.
 
 Docker builds also carry the app version as image metadata and tag release images with the same SemVer value.
 
@@ -127,6 +128,57 @@ If you need to inspect the volume:
 ```bash
 docker volume inspect finance_tracker_data
 ```
+
+## Configuration
+
+All settings are environment variables:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `FINANCE_TRACKER_DATA_DIR` | the app's directory (`/data` in Docker) | SQLite files, and `secret.key` with either database |
+| `FINANCE_TRACKER_DATABASE_URL` | unset (SQLite) | PostgreSQL connection URL; see [PostgreSQL](#postgresql) |
+| `FINANCE_TRACKER_DB_SCHEMA` | the login's default `search_path` | PostgreSQL schema for the app's tables |
+| `FINANCE_TRACKER_SECRET` | generated and saved to `DATA_DIR/secret.key` | Login token signing key. If it doesn't persist, everyone is logged out on restart |
+| `FINANCE_TRACKER_TOKEN_TTL` | `604800` (7 days) | Login lifetime in seconds |
+| `ADMIN_USER` | `admin` | Admin username, used only on first start when there are no users |
+| `ADMIN_PASSWORD` | random, printed once | Admin password on first start; also used by `--reset-admin-password` |
+
+## PostgreSQL
+
+By default data lives in SQLite files under `FINANCE_TRACKER_DATA_DIR`. To use PostgreSQL instead, set:
+
+```bash
+FINANCE_TRACKER_DATABASE_URL=postgresql://finance:PASSWORD@HOST:5432/DBNAME
+FINANCE_TRACKER_DB_SCHEMA=finance_app
+```
+
+In the URL, percent-encode special characters in the password (`@` → `%40`, `:` → `%3A`, `/` → `%2F`, `#` → `%23`, `%` → `%25`), and add `?sslmode=require` to require TLS. Any libpq connection parameter can be added the same way.
+
+The login needs only `USAGE` and `CREATE` on that schema. The app creates its tables there, all prefixed `ft_`, so they can sit next to unrelated tables:
+
+- `ft_users`, `ft_api_keys`: shared.
+- `ft_u<user id>_accounts`, `_months`, `_payees`, `_templates`, `_transactions`, `_schema_version`: one set per user, created on first use.
+
+`FINANCE_TRACKER_DATA_DIR` is still used for `secret.key` unless `FINANCE_TRACKER_SECRET` is set.
+
+To move existing SQLite data, stop the app, then with the same three variables set run:
+
+```bash
+python3 scripts/sqlite_to_postgres.py
+```
+
+It copies all users, keys and data in one transaction, keeping ids, and refuses to run if PostgreSQL already has users.
+
+To run the tests against PostgreSQL locally:
+
+```bash
+docker run -d --name ft-pg -e POSTGRES_PASSWORD=postgres -p 55432:5432 \
+  -v "$PWD/tests/postgres_setup.sql:/docker-entrypoint-initdb.d/setup.sql:ro" postgres:17-alpine
+FINANCE_TRACKER_TEST_DATABASE_URL=postgresql://finance:finance@localhost:55432/postgres \
+FINANCE_TRACKER_TEST_DB_SCHEMA=finance_app pytest
+```
+
+The tests drop and recreate the `ft_` tables in that schema, so they read only these `TEST_` variables and ignore the app's own `FINANCE_TRACKER_DATABASE_URL`. Never point them at a real database.
 
 ## GitHub Actions Publish
 

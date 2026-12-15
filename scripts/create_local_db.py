@@ -7,14 +7,12 @@ Defaults: csv_path=transactions_20260509.csv, username=local, password=local
 """
 import os, sys, csv
 from pathlib import Path
-import sqlite3
 
 ROOT = Path(__file__).resolve().parents[1]
 CSV_DEFAULT = ROOT / 'transactions_20260509.csv'
 
 sys.path.insert(0, str(ROOT))
-from users import open_users_db, ensure_users_schema, get_user_by_username, create_user, user_db_path
-from db_migrations import ensure_schema
+from users import open_users_db, ensure_users_schema, get_user_by_username, create_user, open_user_db
 
 
 def parse_bool(val):
@@ -40,12 +38,7 @@ def main():
         print(f"Using existing user: {username}")
 
     # Ensure user's tracker.db exists and schema applied
-    tdb_path = user_db_path(data_dir, user['dir_name'])
-    os.makedirs(os.path.dirname(tdb_path), exist_ok=True)
-    conn = sqlite3.connect(tdb_path)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys=ON")
-    ensure_schema(conn)
+    conn = open_user_db(data_dir, user)
 
     # Read CSV and insert months + transactions
     if not csv_path.exists():
@@ -57,7 +50,7 @@ def main():
         months_seen = set(r['Month'] for r in reader if r.get('Month'))
     # Insert months
     for m in sorted(months_seen):
-        conn.execute("INSERT OR IGNORE INTO months(month) VALUES(?)", (m,))
+        conn.execute("INSERT INTO months(month) VALUES(?) ON CONFLICT DO NOTHING", (m,))
     conn.commit()
 
     with open(csv_path, newline='') as fh:
