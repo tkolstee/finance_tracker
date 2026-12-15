@@ -9,6 +9,9 @@ services:
       - "5757:5757"
     environment:
       FINANCE_TRACKER_DATA_DIR: /data
+      # To use PostgreSQL instead of SQLite files (DATA_DIR still holds secret.key):
+      # FINANCE_TRACKER_DATABASE_URL: postgresql://finance:PASSWORD@HOST:5432/DBNAME
+      # FINANCE_TRACKER_DB_SCHEMA: finance_app
     volumes:
       - finance_tracker_data:/data
     restart: unless-stopped

@@ -4,8 +4,32 @@ Each test function gets a fresh temporary data directory, a pre-created
 test user, and an authenticated Flask test client.
 """
 import json
+import os
 import pytest
+
+# Tests drop the app's tables, so they never use the app's own database settings:
+# only the TEST_ variables, which point at a throwaway database.
+os.environ["FINANCE_TRACKER_DATABASE_URL"] = os.environ.get("FINANCE_TRACKER_TEST_DATABASE_URL", "")
+os.environ["FINANCE_TRACKER_DB_SCHEMA"] = os.environ.get("FINANCE_TRACKER_TEST_DB_SCHEMA", "")
 from unittest.mock import patch
+
+
+@pytest.fixture(autouse=True)
+def _fresh_postgres():
+    """With FINANCE_TRACKER_DATABASE_URL set, drop the app's ft_* tables before
+    each test. Other tables in the schema are left alone."""
+    import db
+    if not db.POSTGRES:
+        return
+    from psycopg import sql
+    c = db.pg_connect(db.SHARED_PREFIX)
+    names = [r["tablename"] for r in c.execute(
+        r"SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename LIKE 'ft\_%'")]
+    if names:
+        c.cursor().execute(sql.SQL("DROP TABLE {} CASCADE").format(
+            sql.SQL(", ").join(sql.Identifier(n) for n in names)))
+    c.commit()
+    c.close()
 
 
 @pytest.fixture

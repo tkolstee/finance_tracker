@@ -7,6 +7,8 @@ Environment variables:
   FINANCE_TRACKER_DATA_DIR   Root data directory (default: script directory)
   FINANCE_TRACKER_SECRET     Persistent JWT signing key (auto-generated if unset)
   FINANCE_TRACKER_TOKEN_TTL  Token lifetime in seconds (default: 604800 = 7 days)
+  FINANCE_TRACKER_DATABASE_URL  PostgreSQL URL; unset = SQLite files in DATA_DIR
+  FINANCE_TRACKER_DB_SCHEMA     PostgreSQL schema for the app's tables
   ADMIN_USER                 Admin username for first-time setup (default: admin)
   ADMIN_PASSWORD             Admin password for first-time setup (random if unset)
 
@@ -15,19 +17,20 @@ CLI flags:
                              env var, or generates a random one and prints it)
 """
 
-import os, sys, sqlite3, calendar, shutil, uuid
+import os, sys, calendar, shutil, uuid
 from collections import defaultdict
 from datetime import date
 from flask import (Flask, request, jsonify, render_template,
                    g, redirect, url_for, make_response)
 
-from db_migrations import ensure_schema
+import db
+from db_migrations import current_schema_version
 from version import APP_VERSION
 from users import (
     users_db_exists, open_users_db, ensure_users_schema,
     create_user, get_user_by_id, get_user_by_username, verify_password,
     list_users, update_password, set_admin, rename_user, delete_user,
-    generate_random_password, user_data_dir, user_db_path,
+    generate_random_password, user_data_dir, user_db_path, open_user_db,
     create_api_key, list_api_keys, delete_api_key, get_user_by_api_key,
 )
 from auth import (
@@ -71,15 +74,7 @@ def get_user_db():
     uc.close()
     if not user:
         raise RuntimeError("User not found")
-    udir   = user_data_dir(DATA_DIR, user["dir_name"])
-    dbpath = user_db_path(DATA_DIR, user["dir_name"])
-    os.makedirs(udir, exist_ok=True)
-    c = sqlite3.connect(dbpath, timeout=30)
-    c.row_factory = sqlite3.Row
-    c.execute("PRAGMA foreign_keys=ON")
-    c.execute("PRAGMA journal_mode=WAL")
-    c.execute("PRAGMA busy_timeout=30000")
-    ensure_schema(c)
+    c = open_user_db(DATA_DIR, user)
     g._user_db = c
     return c
 
@@ -137,12 +132,13 @@ def insert_txn_row(c, *, month, date, payee, category, subcategory="", amount, e
     cur = c.execute(
         "INSERT INTO transactions(month,date,payee,category,subcategory,amount,entry_type,"
         "status,recurs_monthly,is_automatic,is_adhoc,notes,sort_order,account_id,"
-        "transfer_group_id,transfer_role,transfer_account_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "transfer_group_id,transfer_role,transfer_account_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+        "RETURNING id",
         (month, date, payee, category, subcategory or "", float(amount), entry_type, status,
          int(recurs_monthly), int(is_automatic), int(is_adhoc), notes, int(sort_order),
          int(account_id), transfer_group_id, transfer_role, transfer_account_id)
     )
-    return cur.lastrowid
+    return cur.fetchone()[0]
 
 
 def update_transfer_pair(c, txn, fields):
@@ -454,7 +450,6 @@ def admin_create_user():
         uc.close()
         return jsonify({"error": str(e)}), 400
     uc.close()
-    os.makedirs(user_data_dir(DATA_DIR, user["dir_name"]), exist_ok=True)
     return jsonify(user), 201
 
 
@@ -536,10 +531,9 @@ def admin_reset_user_data(uid):
     uc.close()
     if not user:
         return jsonify({"error": "not found"}), 404
-    dbpath = user_db_path(DATA_DIR, user["dir_name"])
-    if not os.path.exists(dbpath):
+    if not db.POSTGRES and not os.path.exists(user_db_path(DATA_DIR, user["dir_name"])):
         return jsonify({"ok": True, "note": "No database found for this user"})
-    c = sqlite3.connect(dbpath)
+    c = open_user_db(DATA_DIR, user)
     if mode == "all":
         c.execute("DELETE FROM transactions")
         c.execute("DELETE FROM templates")
@@ -550,6 +544,7 @@ def admin_reset_user_data(uid):
     elif mode == "template":
         c.execute("DELETE FROM templates")
     c.commit()
+    c.close()
     return jsonify({"ok": True, "mode": mode, "user": user["username"]})
 
 
@@ -710,7 +705,7 @@ def global_balances():
 @require_auth
 def app_meta():
     c              = get_user_db()
-    schema_version = int(c.execute("PRAGMA user_version").fetchone()[0] or 0)
+    schema_version = current_schema_version(c)
     return jsonify({
         "app_version":       APP_VERSION,
         "db_schema_version": schema_version,
@@ -751,7 +746,7 @@ def list_txns(month):
 def add_txn(month):
     d = request.get_json()
     c = get_user_db()
-    c.execute("INSERT OR IGNORE INTO months(month) VALUES(?)", (month,))
+    c.execute("INSERT INTO months(month) VALUES(?) ON CONFLICT DO NOTHING", (month,))
     account_id = int(d.get("account_id") or default_account_id(c))
     transfer_account_id = d.get("transfer_account_id")
     transfer_group_id = d.get("transfer_group_id") or (uuid.uuid4().hex if transfer_account_id else None)
@@ -896,11 +891,11 @@ def list_all_txns():
         rows = c.execute(
             f"{TXN_SELECT} WHERE "
             f"(t.account_id IN ({placeholders}) OR t.transfer_account_id IN ({placeholders})) "
-            f"ORDER BY t.date,t.id",
+            f"ORDER BY t.date NULLS FIRST,t.id",
             (*account_ids, *account_ids),
         ).fetchall()
     else:
-        rows = c.execute(f"{TXN_SELECT} ORDER BY t.date,t.id").fetchall()
+        rows = c.execute(f"{TXN_SELECT} ORDER BY t.date NULLS FIRST,t.id").fetchall()
     result = [D(r) for r in rows]
     if collapse:
         result = collapse_transfer_rows(result, account_ids)
@@ -917,7 +912,7 @@ def add_txn_any():
     if not month:
         return jsonify({"error": "date (YYYY-MM-DD) is required"}), 400
     c = get_user_db()
-    c.execute("INSERT OR IGNORE INTO months(month) VALUES(?)", (month,))
+    c.execute("INSERT INTO months(month) VALUES(?) ON CONFLICT DO NOTHING", (month,))
     account_id = int(d.get("account_id") or default_account_id(c))
     transfer_account_id = d.get("transfer_account_id")
     transfer_group_id = d.get("transfer_group_id") or (uuid.uuid4().hex if transfer_account_id else None)
@@ -1009,10 +1004,10 @@ def push_to_template(tid):
     else:
         cur = c.execute(
               "INSERT INTO templates(payee,category,entry_type,amount,day_of_month,is_automatic,notes,sort_order,account_id,transfer_account_id)"
-              " VALUES(?,?,?,?,?,?,?,?,?,?)",
+              " VALUES(?,?,?,?,?,?,?,?,?,?) RETURNING id",
             (source_txn["payee"], source_txn["category"], source_txn["entry_type"], source_txn["amount"], day,
                source_txn["is_automatic"], source_txn["notes"], order_num * 10, source_txn["account_id"], source_txn["transfer_account_id"]))
-        rid = cur.lastrowid
+        rid = cur.fetchone()[0]
     c.commit()
     result = D(c.execute("SELECT * FROM templates WHERE id=?", (rid,)).fetchone())
     return jsonify(result)
@@ -1024,7 +1019,7 @@ def init_month(month):
     d    = request.get_json() or {}
     mode = d.get("mode", "replace_all")
     c    = get_user_db()
-    c.execute("INSERT OR IGNORE INTO months(month) VALUES(?)", (month,))
+    c.execute("INSERT INTO months(month) VALUES(?) ON CONFLICT DO NOTHING", (month,))
     tmpls    = c.execute("SELECT * FROM templates ORDER BY entry_type DESC,sort_order,id").fetchall()
     year, mo = int(month[:4]), int(month[5:])
     last_day = calendar.monthrange(year, mo)[1]
@@ -1175,12 +1170,14 @@ def add_template():
     c   = get_user_db()
     cur = c.execute(
         "INSERT INTO templates(payee,category,entry_type,amount,day_of_month,"
-        "is_automatic,notes,sort_order,account_id,transfer_account_id) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        "is_automatic,notes,sort_order,account_id,transfer_account_id) VALUES(?,?,?,?,?,?,?,?,?,?) "
+        "RETURNING id",
         (d.get("payee", ""), d.get("category", ""), d.get("entry_type", "debit"),
-         float(d.get("amount", 0)), d.get("day_of_month"), int(d.get("is_automatic", 0)),
+         float(d.get("amount", 0)), int(d["day_of_month"]) if d.get("day_of_month") else None,
+         int(d.get("is_automatic", 0)),
          d.get("notes"), int(d.get("sort_order", 0)), int(d.get("account_id") or default_account_id(c)),
          (int(d.get("transfer_account_id")) if d.get("transfer_account_id") not in (None, "", "null") else None)))
-    new_id = cur.lastrowid
+    new_id = cur.fetchone()[0]
     c.commit()
     return jsonify(D(c.execute("SELECT * FROM templates WHERE id=?", (new_id,)).fetchone())), 201
 
@@ -1245,11 +1242,12 @@ def create_account():
         return jsonify({"error": "name is required"}), 400
     c = get_user_db()
     try:
-        cur = c.execute("INSERT INTO accounts(name,type) VALUES(?,?)", (name, acc_type))
+        new_id = c.execute("INSERT INTO accounts(name,type) VALUES(?,?) RETURNING id",
+                           (name, acc_type)).fetchone()[0]
         c.commit()
-    except sqlite3.IntegrityError:
+    except db.IntegrityError:
         return jsonify({"error": "account name already exists"}), 400
-    row = c.execute("SELECT id,name,type,created_at FROM accounts WHERE id=?", (cur.lastrowid,)).fetchone()
+    row = c.execute("SELECT id,name,type,created_at FROM accounts WHERE id=?", (new_id,)).fetchone()
     return jsonify(D(row)), 201
 
 
@@ -1274,7 +1272,7 @@ def update_account(aid):
     try:
         c.execute(f"UPDATE accounts SET {','.join(fields)} WHERE id=?", vals)
         c.commit()
-    except sqlite3.IntegrityError:
+    except db.IntegrityError:
         return jsonify({"error": "account name already exists"}), 400
     row = c.execute("SELECT id,name,type,created_at FROM accounts WHERE id=?", (aid,)).fetchone()
     if not row:
@@ -1309,7 +1307,7 @@ def list_categories():
             SELECT category, subcategory FROM payees WHERE category!=''
             UNION
             SELECT category, '' AS subcategory FROM templates WHERE category!=''
-        ) GROUP BY category, subcategory
+        ) AS c GROUP BY category, subcategory
         ORDER BY category, subcategory
     """).fetchall()
     hierarchy = {}
@@ -1356,11 +1354,12 @@ def create_payee():
         return jsonify({"error": "name is required"}), 400
     c = get_user_db()
     try:
-        cur = c.execute("INSERT INTO payees(name, category, subcategory) VALUES(?, ?, ?)", (name, category, subcategory))
+        new_id = c.execute("INSERT INTO payees(name, category, subcategory) VALUES(?, ?, ?) RETURNING id",
+                           (name, category, subcategory)).fetchone()[0]
         c.commit()
     except Exception as e:
         return jsonify({"error": str(e)}), 400
-    row = c.execute("SELECT id, name, category, subcategory FROM payees WHERE id=?", (cur.lastrowid,)).fetchone()
+    row = c.execute("SELECT id, name, category, subcategory FROM payees WHERE id=?", (new_id,)).fetchone()
     return jsonify(D(row)), 201
 
 
@@ -1471,13 +1470,12 @@ def init_users(data_dir: str) -> None:
     admin = create_user(uc, admin_user, admin_pass, is_admin=True)
     uc.close()
 
-    admin_dir = user_data_dir(data_dir, admin["dir_name"])
-    os.makedirs(admin_dir, exist_ok=True)
-
-    # Migrate any existing tracker.db at the data root
+    # Migrate any existing single-user tracker.db at the data root (SQLite only;
+    # for PostgreSQL use scripts/sqlite_to_postgres.py)
     old_db = os.path.join(data_dir, "tracker.db")
     new_db = user_db_path(data_dir, admin["dir_name"])
-    if os.path.exists(old_db):
+    if not db.POSTGRES and os.path.exists(old_db):
+        os.makedirs(user_data_dir(data_dir, admin["dir_name"]), exist_ok=True)
         shutil.copy2(old_db, new_db)
         print(f"  ✓  Migrated existing tracker.db → {admin['dir_name']}/tracker.db")
 
@@ -1489,7 +1487,7 @@ def init_users(data_dir: str) -> None:
         print(f"  │                   ↑ SAVE THIS — it will not be shown again")
     else:
         print(f"  │  Admin password : (set via ADMIN_PASSWORD env var)")
-    print(f"  │  Data directory : {data_dir}")
+    print(f"  │  Database       : {'PostgreSQL' if db.POSTGRES else data_dir}")
     print("  └─────────────────────────────────────────────────────────────")
     print("")
 
@@ -1510,9 +1508,12 @@ if __name__ == "__main__":
 
     if args.list_users:
         users_path = os.path.join(DATA_DIR, "users.db")
-        print(f"\n  users.db path : {users_path}")
-        print(f"  exists        : {os.path.exists(users_path)}")
-        if os.path.exists(users_path):
+        if db.POSTGRES:
+            print(f"\n  database      : PostgreSQL, schema {db.DB_SCHEMA or '(default)'}")
+        else:
+            print(f"\n  users.db path : {users_path}")
+            print(f"  exists        : {os.path.exists(users_path)}")
+        if db.POSTGRES or os.path.exists(users_path):
             uc    = open_users_db(DATA_DIR)
             users = list_users(uc)
             uc.close()
